@@ -61,3 +61,4 @@ diffusiondb_product_industrial/
 diffusiondb_product_industrial_unzip/
 final_filtered_images/
 .claude
+output/

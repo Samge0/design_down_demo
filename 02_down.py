@@ -39,23 +39,8 @@ print(f"共需要下载 {len(part_ids)} 个 part（文件夹）")
 print(f"part_id 范围: {min(part_ids)} ~ {max(part_ids)}")
 print(f"总图像数量: {len(df)} 张")
 
-# 2. 为了减少下载命令次数，把连续的 part_id 合并成 range 下载
-def get_ranges(part_ids):
-    ranges = []
-    start = part_ids[0]
-    prev = part_ids[0]
-
-    for current in part_ids[1:]:
-        if current != prev + 1:
-            ranges.append((start, prev))
-            start = current
-        prev = current
-    ranges.append((start, prev))
-    return ranges
-
-ranges = get_ranges(part_ids)
-
-print(f"合并后实际需要执行 {len(ranges)} 次下载")
+# 2. 找出需要下载的 parts（排除已存在且完整的）
+parts_to_download = []
 
 # 3. 检查已存在的文件（并验证完整性）
 output_path = Path(output_dir)
@@ -105,23 +90,28 @@ for cf in corrupted_files:
 if deleted_corrupted > 0:
     print(f"\n已删除 {deleted_corrupted} 个损坏文件")
 
-total_ranges = len(ranges)
-for idx, (start, end) in enumerate(ranges, 1):
-    # 检查这个 range 中的所有 part 是否都已存在且完整
-    range_parts = set(range(start, end + 1))
-    # 从现有文件中排除损坏的
-    valid_parts = existing_parts - corrupted_parts
+# 从现有文件中排除损坏的
+valid_parts = existing_parts - corrupted_parts
 
-    if range_parts.issubset(valid_parts):
-        print(f"\n[{idx}/{total_ranges}] part {start:06d} ~ {end:06d} 已存在且完整，跳过")
-        skipped_count += len(range_parts)
-        success_parts.update(range_parts)
+# 遍历每个 part，如果已存在则跳过
+for part_id in part_ids:
+    if part_id in valid_parts:
+        skipped_count += 1
+        success_parts.add(part_id)
         continue
 
+    # 需要下载这个 part
+    parts_to_download.append(part_id)
+
+total_parts = len(part_ids)
+to_download_count = len(parts_to_download)
+
+print(f"\n需要下载: {to_download_count} 个，跳过已存在: {skipped_count} 个")
+
+for idx, part_id in enumerate(parts_to_download, 1):
     cmd = [
         sys.executable, "download.py",
-        "-i", str(start),
-        "-r", str(end),
+        "-i", str(part_id),
         "-o", output_dir
     ]
 
@@ -131,27 +121,24 @@ for idx, (start, end) in enumerate(ranges, 1):
     if use_large:
         cmd.append("-l")
 
-    print(f"\n[{idx}/{total_ranges}] 正在下载 part {start:06d} ~ {end:06d} ...")
+    print(f"\n[{idx}/{to_download_count}] 正在下载 part-{part_id:06d} ...")
 
     try:
         result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        print(f"✓ 下载成功")
         # 下载成功后验证文件完整性
-        newly_downloaded = []
-        for part_id in range_parts:
-            zip_file = output_path / f"part-{part_id:06d}.zip"
-            if zip_file.exists():
-                if check_zip完整性(zip_file):
-                    success_parts.add(part_id)
-                    newly_downloaded.append(part_id)
-                else:
-                    print(f"  ⚠ part-{part_id:06d}.zip 下载后验证失败")
-        if newly_downloaded:
-            print(f"  验证通过: {len(newly_downloaded)} 个文件")
+        zip_file = output_path / f"part-{part_id:06d}.zip"
+        if zip_file.exists():
+            if check_zip完整性(zip_file):
+                success_parts.add(part_id)
+                print(f"✓ 下载成功并验证通过")
+            else:
+                print(f"⚠ part-{part_id:06d}.zip 下载后验证失败")
+        else:
+            print(f"⚠ part-{part_id:06d}.zip 下载后文件不存在")
     except subprocess.CalledProcessError as e:
         print(f"✗ 下载失败")
-        # 记录失败的 range
-        failed_parts.append((start, end, str(e)))
+        # 记录失败的 part
+        failed_parts.append((part_id, str(e)))
         if e.stderr:
             print(f"  错误信息: {e.stderr[-200:]}")
 
