@@ -4,6 +4,7 @@ import os
 import sys
 import re
 import zipfile
+import time
 from pathlib import Path
 
 # ================== 配置区域 ==================
@@ -11,8 +12,8 @@ filtered_parquet = "product_industrial_design_filtered.parquet"   # 你的筛选
 output_dir = "./output/diffusiondb_product_industrial"                   # 下载保存目录
 unzip_after_download = False                                      # 是否自动解压
 use_large = True                                                  # True 表示用 DiffusionDB Large（14M版本）
-
-# 如果你用的是 Large 版本，把上面改成 True
+max_retries = 5                                                   # 最大重试次数
+initial_retry_delay = 5                                          # 初始重试延迟（秒）
 # =============================================
 
 def check_zip完整性(zip_path: Path) -> bool:
@@ -38,26 +39,63 @@ if not part_ids:
 print(f"共需要下载 {len(part_ids)} 个 part（文件夹）")
 print(f"part_id 范围: {min(part_ids)} ~ {max(part_ids)}")
 print(f"总图像数量: {len(df)} 张")
+print(f"正在检查当前存在的zip文件的完整性并启动下载，请稍后...")
 
 # 2. 找出需要下载的 parts（排除已存在且完整的）
 parts_to_download = []
 
 # 3. 检查已存在的文件（并验证完整性）
 output_path = Path(output_dir)
+cache_file = Path("./output/check_success.txt")
 existing_parts = set()      # 完整的文件
 corrupted_parts = set()     # 损坏的文件
 corrupted_files = []        # 损坏的文件路径列表
 
+# 从缓存文件加载已知的完整 parts
+cached_parts = set()
+if cache_file.exists():
+    with open(cache_file, 'r') as f:
+        cached_parts = set(int(line.strip()) for line in f if line.strip().isdigit())
+    print(f"从缓存加载了 {len(cached_parts)} 个已验证的完整文件")
+
 if output_path.exists():
-    for zip_file in output_path.glob("part-*.zip"):
+    zip_files = list(output_path.glob("part-*.zip"))
+
+    # 过滤出需要检查的文件（不在缓存中的）
+    files_to_check = []
+    skipped_from_cache = 0
+
+    for zip_file in zip_files:
         m = re.search(r"part-(\d+)", zip_file.name)
         if m:
             part_id = int(m.group(1))
-            if check_zip完整性(zip_file):
+            # 如果在缓存中，直接添加到 existing_parts，跳过检查
+            if part_id in cached_parts:
                 existing_parts.add(part_id)
-            else:
-                corrupted_parts.add(part_id)
-                corrupted_files.append(zip_file)
+                skipped_from_cache += 1
+                continue
+            files_to_check.append((part_id, zip_file))
+
+    print(f"正在检查 {len(files_to_check)} 个 zip 文件的完整性... (跳过缓存中的 {skipped_from_cache} 个)")
+    print(f"（提示：如果需要每次启动都检查所有zip文件，请手动删除 ./output/check_success.txt 这个缓存文件）")
+
+    for i, (part_id, zip_file) in enumerate(files_to_check, 1):
+        print(f"\r  [{i}/{len(files_to_check)}] 检查 part-{part_id:06d}...", end="", flush=True)
+        if check_zip完整性(zip_file):
+            existing_parts.add(part_id)
+        else:
+            print(f" 损坏")
+            corrupted_parts.add(part_id)
+            corrupted_files.append(zip_file)
+
+    print(f"\r  完成: {len(existing_parts)} 个完整, {len(corrupted_parts)} 个损坏")
+
+    # 保存完整的 part_id 到缓存文件
+    os.makedirs("./output", exist_ok=True)
+    with open(cache_file, 'w') as f:
+        for part_id in sorted(existing_parts):
+            f.write(f"{part_id}\n")
+    print(f"已缓存 {len(existing_parts)} 个完整文件到 {cache_file}")
 
 if existing_parts:
     print(f"\n✓ 发现完整文件 {len(existing_parts)} 个")
@@ -108,39 +146,68 @@ to_download_count = len(parts_to_download)
 
 print(f"\n需要下载: {to_download_count} 个，跳过已存在: {skipped_count} 个")
 
-for idx, part_id in enumerate(parts_to_download, 1):
-    cmd = [
-        sys.executable, "download.py",
-        "-i", str(part_id),
-        "-o", output_dir
-    ]
+def download_with_retry(part_id: int, max_retries: int = max_retries, initial_delay: int = initial_retry_delay) -> bool:
+    """
+    带指数退避重试的下载函数
 
-    if unzip_after_download:
-        cmd.append("-z")
+    返回: True 表示成功，False 表示失败
+    """
+    zip_file = output_path / f"part-{part_id:06d}.zip"
 
-    if use_large:
-        cmd.append("-l")
+    for attempt in range(max_retries):
+        cmd = [
+            sys.executable, "download.py",
+            "-i", str(part_id),
+            "-o", output_dir
+        ]
 
-    print(f"\n[{idx}/{to_download_count}] 正在下载 part-{part_id:06d} ...")
+        if unzip_after_download:
+            cmd.append("-z")
 
-    try:
-        result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        # 下载成功后验证文件完整性
-        zip_file = output_path / f"part-{part_id:06d}.zip"
-        if zip_file.exists():
-            if check_zip完整性(zip_file):
-                success_parts.add(part_id)
-                print(f"✓ 下载成功并验证通过")
+        if use_large:
+            cmd.append("-l")
+
+        try:
+            # 如果文件已存在但可能不完整，先删除
+            if zip_file.exists():
+                try:
+                    zip_file.unlink()
+                except Exception:
+                    pass
+
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+            # 验证下载的文件
+            if zip_file.exists() and check_zip完整性(zip_file):
+                return True
             else:
-                print(f"⚠ part-{part_id:06d}.zip 下载后验证失败")
-        else:
-            print(f"⚠ part-{part_id:06d}.zip 下载后文件不存在")
-    except subprocess.CalledProcessError as e:
-        print(f"✗ 下载失败")
-        # 记录失败的 part
-        failed_parts.append((part_id, str(e)))
-        if e.stderr:
-            print(f"  错误信息: {e.stderr[-200:]}")
+                # 文件不完整，删除后重试
+                if zip_file.exists():
+                    try:
+                        zip_file.unlink()
+                    except Exception:
+                        pass
+                if attempt < max_retries - 1:
+                    delay = initial_delay * (2 ** attempt)  # 指数退避
+                    time.sleep(delay)
+
+        except (subprocess.CalledProcessError, Exception) as e:
+            if attempt < max_retries - 1:
+                delay = initial_delay * (2 ** attempt)  # 指数退避
+                time.sleep(delay)
+
+    return False
+
+for idx, part_id in enumerate(parts_to_download, 1):
+    print(f"\r[{idx}/{to_download_count}] 正在下载 part-{part_id:06d}...", end="", flush=True)
+    success = download_with_retry(part_id)
+
+    if success:
+        success_parts.add(part_id)
+        print(f" ✓")
+    else:
+        failed_parts.append(part_id)
+        print(f" ✗ 重试 {max_retries} 次后仍失败")
 
 # 5. 汇总统计
 print("\n" + "=" * 50)
