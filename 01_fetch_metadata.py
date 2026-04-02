@@ -41,5 +41,19 @@ filtered = df[
 # filtered = filtered[filtered['prompt'].str.contains(quality_pattern, case=False, na=False)]
 
 print(f"找到 {len(filtered)} 张图像")
+
+# 统计需要下载的压缩包数量（每个 part_id 对应一个 zip 文件）
+unique_part_count = filtered['part_id'].nunique()
+print(f"需要下载 {unique_part_count} 个压缩包文件 (zip)")
+
+# 估算下载大小（每个压缩包约 500M）
+avg_zip_size_mb = 500
+total_size_gb = (unique_part_count * avg_zip_size_mb) / 1024
+print(f"估算下载大小: {total_size_gb:.1f} GB （按每个压缩包{avg_zip_size_mb}M估算）")
+
+# 显示 part_id 的范围
+part_ids = sorted(filtered['part_id'].unique())
+print(f"part_id 范围: {min(part_ids)} ~ {max(part_ids)}")
+
 filtered.to_parquet("product_industrial_design_filtered.parquet")
 print("已保存到: product_industrial_design_filtered.parquet")
